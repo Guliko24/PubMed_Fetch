@@ -1,5 +1,6 @@
 """Reusable PubMed, BM25 and vector-search functions."""
 
+import hashlib
 import json
 import os
 import re
@@ -322,3 +323,45 @@ def reciprocal_rank_fusion(
         combined.values(),
         key=lambda item: (-item["rrf_score"], item["pmid"]),
     )[:top_k]
+
+
+def embeddings_path(documents: list[dict[str, Any]], folder: str | Path) -> Path:
+    """Path of the saved embeddings that match these documents and MODEL_NAME.
+
+    The file name holds a fingerprint of the model and every document, so
+    an embeddings file made from other documents or another model is never
+    picked up by mistake. Same scheme as the Week 1 Day 4 notebook.
+    """
+    fingerprint_input = json.dumps(
+        {
+            "model": MODEL_NAME,
+            "documents": [
+                {"pmid": d["pmid"], "title": d["title"], "abstract": d["abstract"]}
+                for d in documents
+            ],
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    fingerprint = hashlib.sha256(fingerprint_input).hexdigest()[:16]
+    return Path(folder) / f"day3_embeddings_{fingerprint}.npy"
+
+
+def hybrid_search(
+    query: str,
+    documents: list[dict[str, Any]],
+    bm25_index,
+    doc_embeddings: np.ndarray,
+    top_k: int = 3,
+    rank_constant: int = 60,
+) -> list[dict]:
+    """BM25 + vector search over the whole corpus, fused with RRF.
+
+    Both rankings cover every document before fusion, as in Week 1 Day 4.
+    Returns the top_k fused results (pmid, doc, rrf_score, bm25_rank, vector_rank).
+    """
+    candidate_count = len(documents)
+    bm25_results = search_bm25(bm25_index, documents, query, top_k=candidate_count)
+    vector_results = search_vectors(query, doc_embeddings, documents, top_k=candidate_count)
+    return reciprocal_rank_fusion(
+        bm25_results, vector_results, top_k=top_k, rank_constant=rank_constant
+    )

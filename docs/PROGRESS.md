@@ -23,7 +23,7 @@ Built with LangGraph. New habit: code lives in a `src/pubmed_fetch/` package, no
 | 1 — Foundations | Architecture sketch; can define state, node, edge, tool, workflow, agent | Done: sketch and definitions below |
 | 2 — State and schemas | `Week2_Day2_Graph_Basics.ipynb`; claim schema in `src/pubmed_fetch/schemas.py` | Done 2026-11-18: passed in a fresh Colab runtime (invalid claims rejected; quote check True/False/False as expected) |
 | 3 — Structured extraction | One abstract yields schema-valid claims; missing items are not guessed | Done 2026-11-25 after one revision. Second run (`ee31c61`, `gemini-3.6-flash`, 6 cases): schema-valid, 14/14 claims passed the automatic checks, 11/14 accepted on manual review, 3 `needs_review`; empty case gave 0 claims. One run, not a measured accuracy. Record: `results/week2_day3/20261125T151227Z_gemini-3.6-flash.json` |
-| 4 — Connect retrieval | `src/pubmed_fetch/extract.py` + `Week2_Day4_Extraction.ipynb` | |
+| 4 — Connect retrieval | `src/pubmed_fetch/extract.py` + `Week2_Day4_Extraction.ipynb` | In progress on `week2-day4-retrieval`; Colab test pending. Decisions below |
 | 5 — Reliability | Pass/fail table; pytest passes; README updated | |
 
 ### Day 3 — Observations from one run (not measured accuracy)
@@ -84,6 +84,25 @@ empty case gave 0 claims. Manual review: 11 accepted, 3 `needs_review`:
 
 Open questions: should a group label be a claim alongside its members? Should `real_msn`
 split by disease as well as by marker (it gave 4 claims)?
+
+### Day 4 — Decisions (2026-12-04)
+
+- **Pipeline:** `extract.build_pipeline(search, llm)` = `START -> search -> extract -> check -> END`.
+  `search` is passed in (not imported), so tests can use a fake search. Abstracts are extracted
+  one at a time, in rank order. Retrieval reuses Week 1 Day 4: `search_utils.hybrid_search()`
+  (both rankings over the whole corpus, RRF constant 60) and `embeddings_path()` (fingerprint).
+- **Failures:** a `ValueError` (blank input, unparseable or schema-invalid output; includes
+  pydantic's `ValidationError` and LangChain's `OutputParserException`) concerns one abstract:
+  recorded as `extraction=None` + `error`, and the run continues. Any other exception (key,
+  quota, network, or a bug) is recorded, the remaining hits are marked "not attempted", and
+  `run_error` is set; the notebook saves the run record first and then raises.
+- **Why return instead of raise in the node:** LangGraph discards a node's output when it
+  raises, which would lose the abstracts already extracted (paid API calls).
+- **`extraction=None` is not zero claims:** `None` = extraction did not complete; `[]` = it
+  completed and found nothing. Run records keep the difference (`claims: null` vs `[]`).
+- **Error text:** exception type + message cut to 300 characters; review before pushing.
+- **Tested without API:** blank abstracts are recorded and the run continues (notebook
+  section 3). Schema-rejection and quota failures need a fake LLM: Day 5 pytest.
 
 ### DEFERRED TO WEEK 3 (graph design): relation, condition and involved genes
 
