@@ -40,13 +40,17 @@ def make_run_record(
     results: list[dict[str, Any]],
     review: dict[str, tuple[str, str]],
     repo_dir: str | Path,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the record for one run.
 
     results: one dict per input with keys label, pmid, abstract, expect,
-    extraction (AbstractExtraction) and checks (one evidence_checks dict per claim).
+    extraction (AbstractExtraction, or None if extraction failed) and checks
+    (one evidence_checks dict per claim). Optional keys copied when present:
+    error, rank, rrf_score, bm25_rank, vector_rank.
     review: manual statuses keyed "label#claim number", e.g. "real_msn#2";
     claims without an entry are recorded as "unreviewed".
+    extra: run-level fields such as query, top_k and run_error.
     """
     for key, (status, _note) in review.items():
         if status not in REVIEW_STATUSES:
@@ -55,9 +59,8 @@ def make_run_record(
     cases = []
     for result in results:
         claims = []
-        for number, (claim, checks) in enumerate(
-            zip(result["extraction"].claims, result["checks"]), start=1
-        ):
+        extracted = result["extraction"].claims if result["extraction"] is not None else []
+        for number, (claim, checks) in enumerate(zip(extracted, result["checks"]), start=1):
             status, note = review.get(f"{result['label']}#{number}", ("unreviewed", ""))
             claims.append(
                 {
@@ -67,21 +70,25 @@ def make_run_record(
                     "review": {"status": status, "note": note},
                 }
             )
-        cases.append(
-            {
-                "label": result["label"],
-                "pmid": result["pmid"],
-                "expect": result["expect"],
-                "abstract": result["abstract"],
-                "claims": claims,
-            }
-        )
+        case = {
+            "label": result["label"],
+            "pmid": result["pmid"],
+            "expect": result["expect"],
+        }
+        for key in ("rank", "rrf_score", "bm25_rank", "vector_rank", "error"):
+            if key in result:
+                case[key] = result[key]
+        # None means extraction did not complete; [] means it found no claims.
+        case["claims"] = None if result["extraction"] is None else claims
+        case["abstract"] = result["abstract"]
+        cases.append(case)
 
     return {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model": model,
         "git_commit": git_commit(repo_dir),
         "packages": {name: _package_version(name) for name in PACKAGES},
+        **(extra or {}),
         "prompt": prompt,
         "cases": cases,
     }

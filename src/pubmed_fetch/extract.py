@@ -1,7 +1,10 @@
-"""Week 2 Day 3: structured claim extraction from one abstract with Gemini.
+"""Structured claim extraction with Gemini, and the Week 2 pipeline.
 
-The LLM returns ExtractedClaims (claims only). This module adds the PMID,
-which the pipeline already knows, and returns an AbstractExtraction.
+Day 3: extract_claims() sends one abstract to the LLM, which returns
+ExtractedClaims (claims only); the PMID is added here.
+
+Day 4: build_pipeline() connects retrieval to extraction as a LangGraph
+workflow, START -> search -> extract -> check -> END, one abstract at a time.
 
 Settings come from environment variables, loaded from .env when present:
     GOOGLE_API_KEY  Gemini API key (in Colab: copied from Secrets)
@@ -9,9 +12,12 @@ Settings come from environment variables, loaded from .env when present:
 """
 
 import os
+from typing import Any, Callable, TypedDict
 
 from dotenv import load_dotenv
+from langgraph.graph import END, START, StateGraph
 
+from pubmed_fetch.graph_basics import evidence_checks
 from pubmed_fetch.schemas import AbstractExtraction, ExtractedClaims
 
 
@@ -108,3 +114,104 @@ def extract_claims(pmid: str, abstract: str, llm=None) -> AbstractExtraction:
     # Validate again whatever LangChain returned (model instance or plain dict).
     claims = ExtractedClaims.model_validate(output).claims
     return AbstractExtraction(pmid=pmid, claims=claims)
+
+
+# --- Day 4: retrieval -> extraction pipeline -------------------------------
+
+SearchFn = Callable[[str, int], list[dict[str, Any]]]
+"""search(query, top_k) -> fused results, each with pmid, doc, rrf_score,
+bm25_rank and vector_rank (the shape search_utils.hybrid_search returns)."""
+
+
+class PipelineState(TypedDict, total=False):
+    query: str
+    top_k: int
+    hits: list[dict[str, Any]]  # search results: pmid, title, abstract, ranks
+    extractions: list[dict[str, Any]]  # per hit: hit + AbstractExtraction, or None + error
+    run_error: str | None  # set when the run stopped early; remaining hits not attempted
+    checked: list[dict[str, Any]]  # per hit: + evidence checks per claim
+
+
+def _short_error(error: Exception, limit: int = 300) -> str:
+    """Exception type and message, cut short so a run record never carries a
+    long provider payload. Review saved errors before pushing them anyway."""
+    message = str(error).replace("\n", " ")
+    if len(message) > limit:
+        message = message[:limit] + "..."
+    return f"{type(error).__name__}: {message}"
+
+
+def build_pipeline(search: SearchFn, llm=None):
+    """Compile START -> search -> extract -> check -> END.
+
+    search is passed in rather than imported, so tests can use a fake one.
+    Each abstract is sent to the LLM separately, in rank order.
+    """
+    llm = llm or get_llm()
+
+    def search_node(state: PipelineState) -> dict[str, Any]:
+        results = search(state["query"], state.get("top_k", 3))
+        hits = [
+            {
+                "rank": rank,
+                "pmid": result["pmid"],
+                "title": result["doc"].get("title", ""),
+                "abstract": result["doc"]["abstract"],
+                "rrf_score": result["rrf_score"],
+                "bm25_rank": result["bm25_rank"],
+                "vector_rank": result["vector_rank"],
+            }
+            for rank, result in enumerate(results, start=1)
+        ]
+        return {"hits": hits}
+
+    def extract_node(state: PipelineState) -> dict[str, Any]:
+        extractions = []
+        run_error = None
+        for hit in state["hits"]:
+            if run_error is not None:
+                extractions.append(
+                    {**hit, "extraction": None, "error": "not attempted: run stopped earlier"}
+                )
+                continue
+            try:
+                extraction = extract_claims(hit["pmid"], hit["abstract"], llm=llm)
+                extractions.append({**hit, "extraction": extraction, "error": None})
+            except ValueError as error:
+                # About this abstract only: blank input, or output that cannot be
+                # parsed or fails the schema (pydantic's ValidationError and
+                # LangChain's OutputParserException are both ValueErrors).
+                # Record it and continue with the next abstract.
+                extractions.append({**hit, "extraction": None, "error": _short_error(error)})
+            except Exception as error:
+                # Likely run-wide (authentication, quota, network, outage) or a bug.
+                # Record it and skip the remaining abstracts. The node still returns,
+                # because LangGraph discards a node's result when it raises, which
+                # would lose the abstracts already extracted. The caller stops the
+                # run on run_error after saving the record.
+                extractions.append({**hit, "extraction": None, "error": _short_error(error)})
+                run_error = f"PMID {hit['pmid']}: {_short_error(error)}"
+        return {"extractions": extractions, "run_error": run_error}
+
+    def check_node(state: PipelineState) -> dict[str, Any]:
+        checked = []
+        for item in state["extractions"]:
+            if item["extraction"] is None:
+                checked.append({**item, "checks": []})
+                continue
+            checks = [
+                evidence_checks(claim, item["abstract"])
+                for claim in item["extraction"].claims
+            ]
+            checked.append({**item, "checks": checks})
+        return {"checked": checked}
+
+    builder = StateGraph(PipelineState)
+    builder.add_node("search", search_node)
+    builder.add_node("extract", extract_node)
+    builder.add_node("check", check_node)
+    builder.add_edge(START, "search")
+    builder.add_edge("search", "extract")
+    builder.add_edge("extract", "check")
+    builder.add_edge("check", END)
+    return builder.compile()
